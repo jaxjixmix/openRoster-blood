@@ -1,0 +1,169 @@
+// Timesheet hours + pay-stub math ported from OpenRoster's PocketBase hooks (pb/pb_hooks/lib.js).
+namespace openroster.timesheet
+
+/// Hours for one day after daily/weekly overtime split.
+@derive(Copy, Eq)
+pub struct DayHours {
+    regular: f64
+    overtime: f64
+}
+
+pub struct Timesheet {
+    daily: Map<str, DayHours>
+    regular: f64
+    overtime: f64
+}
+
+/// Rounds minutes to the nearest `step` (0 = no rounding, as in the original).
+pub fn round_minutes(minutes: f64, step: f64) -> f64 {
+    if step <= 0.0 { return minutes }
+    openroster.dates.round2(std.f64.round(minutes / step) * step)
+}
+
+/// Daily overtime first, then weekly overtime over `weekly_limit`.
+/// Mirrors computeTimesheetHours(byDayMinutes, dailyLimit, weeklyLimit, weekStartsOn).
+pub fn compute_timesheet_hours(
+    by_day_minutes: Map<str, f64>,
+    daily_limit: f64,
+    weekly_limit: f64,
+    week_starts_on: u64,
+) -> Timesheet fails { openroster.dates.DateError } {
+    let days: Vec<str> = []
+    for day in by_day_minutes.keys_view() { days.push(day.clone()) }
+    days.sort()
+
+    let daily: Map<str, DayHours> = Map.new()
+    for day in days.view_of() {
+        let minutes = by_day_minutes.lookup(day) ?? 0.0
+        let hours = openroster.dates.round2(minutes / 60.0)
+        let overtime = if daily_limit > 0.0 { openroster.dates.round2(std.f64.max(0.0, hours - daily_limit)) } else { 0.0 }
+        daily.insert(day.clone(), DayHours { regular: openroster.dates.round2(hours - overtime), overtime: overtime })
+    }
+
+    let week_totals: Map<str, f64> = Map.new()
+    for day in days.view_of() {
+        let week = openroster.dates.week_key(day, week_starts_on)?
+        let hours = daily.lookup(day) ?? DayHours { regular: 0.0, overtime: 0.0 }
+        let total = week_totals.lookup(week) ?? 0.0
+        week_totals.insert(week.clone(), openroster.dates.round2(total + hours.regular))
+    }
+
+    for day in days.view_of() {
+        let week = openroster.dates.week_key(day, week_starts_on)?
+        let total = week_totals.lookup(week) ?? 0.0
+        if total > weekly_limit {
+            let excess = openroster.dates.round2(total - weekly_limit)
+            let hours = daily.lookup(day) ?? DayHours { regular: 0.0, overtime: 0.0 }
+            let take = std.f64.min(excess, hours.regular)
+            daily.insert(day.clone(), DayHours {
+                regular: openroster.dates.round2(hours.regular - take),
+                overtime: openroster.dates.round2(hours.overtime + take),
+            })
+            week_totals.insert(week.clone(), openroster.dates.round2(total - take))
+        }
+    }
+
+    let regular = 0.0
+    let overtime = 0.0
+    for day in days.view_of() {
+        let hours = daily.lookup(day) ?? DayHours { regular: 0.0, overtime: 0.0 }
+        regular += hours.regular
+        overtime += hours.overtime
+    }
+    Timesheet { daily: daily, regular: openroster.dates.round2(regular), overtime: openroster.dates.round2(overtime) }
+}
+
+/// Booked leave days: weekdays only, unless the range covers a weekend only.
+pub fn leave_days(start_date: str, end_date: str) -> Vec<str> fails { openroster.dates.DateError } {
+    let all: Vec<str> = []
+    let day: str = start_date.clone()
+    while day <= end_date {
+        all.push(day.clone())
+        day = openroster.dates.add_days(day, 1)?
+    }
+    let weekdays: Vec<str> = []
+    for d in all.view_of() {
+        let wd = openroster.dates.weekday(d)?
+        if wd != 0 && wd != 6 { weekdays.push(d.clone()) }
+    }
+    if weekdays.len() > 0 { weekdays } else { all }
+}
+
+/// An availability window (local weekday 0-6, "HH:MM" start/end; end <= start runs past midnight).
+@derive(Copy, Eq)
+pub struct Window {
+    weekday: u64
+    start_minutes: u64
+    end_minutes: u64
+}
+
+fn covers_one(windows: [Window], day: u64, from: u64, to: u64) -> bool {
+    for w in windows {
+        if w.weekday % 7 != day % 7 { continue }
+        let opens = w.start_minutes
+        let closes = w.end_minutes
+        if closes <= opens { closes += 1440 }
+        if opens <= from && closes >= to { return true }
+    }
+    false
+}
+
+/// Mirrors availabilityCovers(windows, weekday, startMinutes, endMinutes).
+pub fn availability_covers(windows: [Window], weekday: u64, start_minutes: u64, end_minutes: u64) -> bool {
+    let overnight = end_minutes <= start_minutes
+    let end = if overnight { end_minutes + 1440 } else { end_minutes }
+    if covers_one(windows, weekday, start_minutes, end) { return true }
+    if covers_one(windows, weekday + 6, start_minutes + 1440, end + 1440) { return true }
+    overnight
+        && covers_one(windows, weekday, start_minutes, 1439)
+        && (end_minutes == 0 || covers_one(windows, weekday + 1, 0, end_minutes))
+}
+
+test "daily overtime is applied before weekly overtime" {
+    let by_day: Map<str, f64> = Map.new()
+    by_day.insert("2026-11-02", 8.0 * 60.0)
+    by_day.insert("2026-11-03", 9.0 * 60.0)
+    by_day.insert("2026-11-04", 8.0 * 60.0)
+    let result = compute_timesheet_hours(by_day, 8.0, 40.0, 1)?
+    assert result.regular == 24.0
+    assert result.overtime == 1.0
+    let tue = result.daily.lookup("2026-11-03") ?? DayHours { regular: 0.0, overtime: 0.0 }
+    assert tue.regular == 8.0
+    assert tue.overtime == 1.0
+}
+
+test "weekly overtime converts regular hours over the cap" {
+    let by_day: Map<str, f64> = Map.new()
+    by_day.insert("2026-11-02", 8.0 * 60.0)
+    by_day.insert("2026-11-03", 8.0 * 60.0)
+    by_day.insert("2026-11-04", 8.0 * 60.0)
+    by_day.insert("2026-11-05", 8.0 * 60.0)
+    by_day.insert("2026-11-06", 8.0 * 60.0)
+    by_day.insert("2026-11-07", 8.0 * 60.0)
+    let result = compute_timesheet_hours(by_day, 12.0, 40.0, 1)?
+    assert result.regular == 40.0
+    assert result.overtime == 8.0
+}
+
+test "round_minutes snaps to the step, 0 leaves minutes alone" {
+    assert round_minutes(7.0, 5.0) == 5.0
+    assert round_minutes(8.0, 5.0) == 10.0
+    assert round_minutes(7.0, 0.0) == 7.0
+}
+
+test "leave days are weekdays unless the range is only a weekend" {
+    let days = leave_days("2026-11-02", "2026-11-08")?
+    assert days.len() == 5
+    assert days[0] == "2026-11-02"
+    let weekend = leave_days("2026-11-07", "2026-11-08")?
+    assert weekend.len() == 2
+}
+
+test "availability covers a normal window and an overnight shift" {
+    let w = Window { weekday: 1, start_minutes: 9 * 60, end_minutes: 17 * 60 }
+    assert availability_covers([w], 1, 10 * 60, 12 * 60)
+    assert !availability_covers([w], 1, 16 * 60, 18 * 60)
+    let night = Window { weekday: 3, start_minutes: 22 * 60, end_minutes: 2 * 60 }
+    assert availability_covers([night], 3, 23 * 60, 30)
+    assert !availability_covers([night], 3, 12 * 60, 14 * 60)
+}

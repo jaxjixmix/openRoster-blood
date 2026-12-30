@@ -1,0 +1,150 @@
+// Calendar + timesheet date helpers ported from OpenRoster
+// (pb/pb_hooks/lib.js + web/src/lib/dates.ts) into Blood.
+namespace openroster.dates
+
+/// Malformed date input.
+pub enum DateError {
+    Bad
+}
+
+@derive(Copy, Eq)
+pub struct Date {
+    year: i64
+    month: i64
+    day: i64
+}
+
+// Howard Hinnant's civil-date algorithms: days since 1970-01-01.
+pub fn days_from_civil(d: Date) -> i64 {
+    let y = if d.month <= 2 { d.year - 1 } else { d.year }
+    let era = y / 400
+    let yoe = y - era * 400
+    let mp = (d.month + 9) % 12
+    let doy = (153 * mp + 2) / 5 + d.day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+pub fn civil_from_days(z: i64) -> Date {
+    let z = z + 719468
+    let era = z / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    Date { year: if m <= 2 { y + 1 } else { y }, month: m, day: d }
+}
+
+fn digit(c: u8) -> u64 {
+    if c >= '0' && c <= '9' { (c - '0').to_u64() } else { 255 }
+}
+
+/// Parses "YYYY-MM-DD" (a longer timestamp is accepted and only its date part read).
+pub fn parse_date(s: str) -> Date fails { DateError } {
+    if s.len() < 10 { fail .Bad }
+    let y = digit(s.byte(0)) * 10 + digit(s.byte(1))
+    let y = y * 10 + digit(s.byte(2))
+    let y = y * 10 + digit(s.byte(3))
+    let mo = digit(s.byte(5)) * 10 + digit(s.byte(6))
+    let d = digit(s.byte(8)) * 10 + digit(s.byte(9))
+    if s.byte(4) != '-' || s.byte(7) != '-' { fail .Bad }
+    if digit(s.byte(0)) == 255 || digit(s.byte(1)) == 255 || digit(s.byte(2)) == 255 || digit(s.byte(3)) == 255 { fail .Bad }
+    if digit(s.byte(5)) == 255 || digit(s.byte(6)) == 255 || digit(s.byte(8)) == 255 || digit(s.byte(9)) == 255 { fail .Bad }
+    if mo < 1 || mo > 12 || d < 1 || d > 31 { fail .Bad }
+    Date { year: y.to_i64(), month: mo.to_i64(), day: d.to_i64() }
+}
+
+pub fn pad2(n: i64) -> str {
+    if n < 10 { "0$n" } else { "$n" }
+}
+
+pub fn pad4(n: i64) -> str {
+    if n < 10 { "000$n" } else if n < 100 { "00$n" } else if n < 1000 { "0$n" } else { "$n" }
+}
+
+pub fn format_date(d: Date) -> str {
+    "${pad4(d.year)}-${pad2(d.month)}-${pad2(d.day)}"
+}
+
+/// Adds n days to a "YYYY-MM-DD" date string.
+pub fn add_days(date: str, n: i64) -> str fails { DateError } {
+    let d = parse_date(date)?
+    format_date(civil_from_days(days_from_civil(d) + n))
+}
+
+/// Day of week, 0 = Sunday .. 6 = Saturday.
+pub fn weekday(date: str) -> u64 fails { DateError } {
+    let d = parse_date(date)?
+    let z = days_from_civil(d)
+    ((((z + 4) % 7) + 7) % 7).to_u64()
+}
+
+/// Start of the week containing `date`; weekStartsOn 0 = Sunday, 1 = Monday.
+pub fn week_start_date(date: str, week_starts_on: u64) -> str fails { DateError } {
+    let wd = weekday(date)?
+    let diff = (wd + 7 - (week_starts_on % 7)) % 7
+    add_days(date, 0 - diff.to_i64())?
+}
+
+pub fn week_key(date: str, week_starts_on: u64) -> str fails { DateError } {
+    week_start_date(date, week_starts_on)?
+}
+
+/// Minutes since midnight from "HH:MM".
+pub fn minutes_of_day(hhmm: str) -> u64 {
+    if hhmm.len() < 4 { return 0 }
+    let col = hhmm.find(":") ?? 2
+    let h = std.num.parse_u64(hhmm[0..col]) ?? 0
+    let rest = hhmm[col + 1..]
+    let m = std.num.parse_u64(rest) ?? 0
+    h * 60 + m
+}
+
+/// Rounds n to 2 decimals (money).
+pub fn round2(n: f64) -> f64 {
+    std.f64.round(n * 100.0) / 100.0
+}
+
+pub fn last_day_of_month(year: i64, month: i64) -> i64 {
+    let d = Date { year: year, month: month, day: 1 }
+    let next = if month == 12 { Date { year: year + 1, month: 1, day: 1 } } else { Date { year: year, month: month + 1, day: 1 } }
+    days_from_civil(next) - days_from_civil(d)
+}
+
+test "add_days crosses month and year" {
+    assert add_days("2026-12-31", 1)? == "2027-01-01"
+    assert add_days("2026-03-01", -1)? == "2026-02-28"
+    assert add_days("2024-03-01", -1)? == "2024-02-29"
+}
+
+test "weekday is 0 for Sunday" {
+    assert weekday("2026-11-02")? == 1
+    assert weekday("2026-11-01")? == 0
+    assert weekday("2026-11-07")? == 6
+}
+
+test "week_start_date starts on Monday or Sunday" {
+    assert week_start_date("2026-11-04", 1)? == "2026-11-02"
+    assert week_start_date("2026-11-04", 0)? == "2026-11-01"
+    assert week_key("2026-11-04", 1)? == "2026-11-02"
+}
+
+test "minutes_of_day parses HH:MM" {
+    assert minutes_of_day("09:30") == 570
+    assert minutes_of_day("00:00") == 0
+    assert minutes_of_day("23:59") == 1439
+}
+
+test "last_day_of_month knows leap years" {
+    assert last_day_of_month(2026, 2) == 28
+    assert last_day_of_month(2024, 2) == 29
+    assert last_day_of_month(2026, 12) == 31
+}
+
+test "round2 halves away from zero" {
+    assert round2(2.345) == 2.35
+    assert round2(0.1 + 0.2) == 0.3
+}
