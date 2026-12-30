@@ -67,6 +67,9 @@ impl http.Status for ApiError {
 @derive(http.Api)
 pub service Roster {
     @http.get(path: "/")
+    fn web() -> http.With<str>
+
+    @http.get(path: "/api")
     fn index() -> Index
 
     @http.get(path: "/health")
@@ -92,6 +95,10 @@ pub service Roster {
 }
 
 layer Roster.Live: Roster needs { sql.Db } {
+    fn web() -> http.With<str> {
+        http.With.ok(openroster.ui.PAGE.clone()).with_header("content-type", "text/html; charset=utf-8")
+    }
+
     fn index() -> Index {
         let eps: Vec<str> = []
         eps.push("GET /health")

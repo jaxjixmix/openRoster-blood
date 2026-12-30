@@ -1,0 +1,147 @@
+// Single-file web console served at "/" — talks to the JSON API on the same origin.
+namespace openroster.ui
+
+pub const PAGE: str = """
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>OpenRoster — Blood</title>
+<style>
+:root{--bg:#0f1216;--panel:#171c22;--line:#28313c;--text:#e8eef5;--muted:#8b98a8;--accent:#3da5ff;--ok:#35c07a}
+*{box-sizing:border-box}
+body{margin:0;font:15px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;background:var(--bg);color:var(--text)}
+header{padding:18px 22px;border-bottom:1px solid var(--line);display:flex;align-items:baseline;gap:12px}
+h1{margin:0;font-size:20px}
+.sub{color:var(--muted);font-size:13px}
+main{max-width:1000px;margin:0 auto;padding:18px}
+section{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px;margin-bottom:16px}
+h2{margin:0 0 12px;font-size:14px;letter-spacing:.04em;color:var(--muted);text-transform:uppercase}
+table{width:100%;border-collapse:collapse;font-size:14px}
+th,td{padding:7px 8px;text-align:left;border-bottom:1px solid var(--line)}
+th{color:var(--muted);font-weight:600}
+input,select,button{font:inherit;padding:7px 10px;border-radius:8px;border:1px solid var(--line);background:#0e1318;color:var(--text)}
+button{cursor:pointer;background:#1f2b38;border-color:#31465c}
+button:hover{background:#274057}
+button.primary{background:var(--accent);border-color:var(--accent);color:#06111c;font-weight:600}
+form{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}
+.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.msg{color:var(--ok);font-size:13px;min-height:18px}
+.err{color:#ff6b6b}
+</style>
+</head>
+<body>
+<header><h1>OpenRoster</h1><span class="sub">Blood rewrite · API + SQLite · <a href="/api" style="color:var(--muted)">api index</a></span></header>
+<main>
+
+<section>
+<h2>People</h2>
+<table id="empTable"><thead><tr><th>#</th><th>Name</th><th>Type</th><th>Rate</th><th>Max h/wk</th></tr></thead><tbody></tbody></table>
+<form id="empForm">
+<input name="first_name" placeholder="First name" required>
+<input name="last_name" placeholder="Last name" required>
+<input name="pay_rate" type="number" step="0.01" min="0" placeholder="Rate" value="25" required>
+<select name="pay_type"><option value="hourly">Hourly</option><option value="salary">Salary</option></select>
+<input name="max_weekly_hours" type="number" step="1" value="40" style="width:90px">
+<button class="primary">Add</button>
+</form>
+<div class="msg" id="empMsg"></div>
+</section>
+
+<section>
+<h2>Clock</h2>
+<div class="row">
+<select id="clockEmp"></select>
+<button data-kind="in">Clock in</button>
+<button data-kind="break_start">Break start</button>
+<button data-kind="break_end">Break end</button>
+<button data-kind="out">Clock out</button>
+</div>
+<div class="msg" id="clockMsg"></div>
+<div class="row" style="margin-top:12px"><button id="loadPunches">Show punches</button></div>
+<table id="punchTable"><thead><tr><th>#</th><th>Kind</th><th>At</th></tr></thead><tbody></tbody></table>
+</section>
+
+<section>
+<h2>Timesheets</h2>
+<div class="row">
+<select id="tsEmp"></select>
+<input id="tsStart" type="date" value="2026-11-01">
+<input id="tsEnd" type="date" value="2026-11-07">
+<button class="primary" id="genTs">Generate</button>
+</div>
+<div class="msg" id="tsMsg"></div>
+<table id="tsTable"><thead><tr><th>#</th><th>Employee</th><th>Week</th><th>Regular</th><th>Overtime</th><th>Status</th></tr></thead><tbody></tbody></table>
+</section>
+
+</main>
+<script>
+var employees = [];
+function el(id){ return document.getElementById(id); }
+function esc(s){ return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
+function api(path, opt){ return fetch(path, opt).then(function(r){ if(!r.ok) throw new Error('HTTP '+r.status); return r.json(); }); }
+function say(id, text, bad){ var n=el(id); n.textContent=text; n.className= bad ? 'msg err' : 'msg'; }
+
+function renderEmployees(){
+  var b = el('empTable').getElementsByTagName('tbody')[0];
+  var html = '';
+  for (var i=0;i<employees.length;i++){ var e=employees[i];
+    html += '<tr><td>'+e.id+'</td><td>'+esc(e.first_name+' '+e.last_name)+'</td><td>'+esc(e.pay_type)+'</td><td>'+e.pay_rate+'</td><td>'+e.max_weekly_hours+'</td></tr>';
+  }
+  b.innerHTML = html;
+  var opts = '';
+  for (var j=0;j<employees.length;j++){ var p=employees[j]; opts += '<option value="'+p.id+'">'+esc(p.first_name+' '+p.last_name)+' ('+p.id+')</option>'; }
+  el('clockEmp').innerHTML = opts; el('tsEmp').innerHTML = opts;
+}
+function loadEmployees(){ return api('/api/openroster/employees').then(function(list){ employees = list; renderEmployees(); }); }
+
+el('empForm').addEventListener('submit', function(ev){
+  ev.preventDefault();
+  var f = ev.target;
+  var body = { first_name: f.first_name.value, last_name: f.last_name.value, pay_rate: Number(f.pay_rate.value), pay_type: f.pay_type.value, max_weekly_hours: Number(f.max_weekly_hours.value) };
+  api('/api/openroster/employees', { method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify(body) })
+    .then(function(){ say('empMsg','Added.'); f.reset(); return loadEmployees(); })
+    .catch(function(e){ say('empMsg', e.message, true); });
+});
+
+document.querySelectorAll('button[data-kind]').forEach(function(btn){
+  btn.addEventListener('click', function(){
+    var emp = Number(el('clockEmp').value);
+    if (!emp) { say('clockMsg','Add an employee first.', true); return; }
+    var body = { employee: emp, kind: btn.getAttribute('data-kind'), punched_at: new Date().toISOString() };
+    api('/api/openroster/clock', { method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify(body) })
+      .then(function(r){ say('clockMsg','Punch #' + r.id + ' ' + r.kind + ' at ' + r.punched_at); })
+      .catch(function(e){ say('clockMsg', e.message, true); });
+  });
+});
+
+function loadPunches(){
+  var emp = Number(el('clockEmp').value); if(!emp) return;
+  api('/api/openroster/punches/' + emp).then(function(rows){
+    var html=''; for (var i=0;i<rows.length;i++){ var r=rows[i]; html += '<tr><td>'+r.id+'</td><td>'+esc(r.kind)+'</td><td>'+esc(r.punched_at)+'</td></tr>'; }
+    el('punchTable').getElementsByTagName('tbody')[0].innerHTML = html;
+  });
+}
+el('loadPunches').addEventListener('click', loadPunches);
+
+function loadTimesheets(){
+  return api('/api/openroster/timesheets').then(function(rows){
+    var html=''; for (var i=0;i<rows.length;i++){ var t=rows[i]; html += '<tr><td>'+t.id+'</td><td>'+t.employee+'</td><td>'+esc(t.week_start)+'</td><td>'+t.regular+'</td><td>'+t.overtime+'</td><td>'+esc(t.status)+'</td></tr>'; }
+    el('tsTable').getElementsByTagName('tbody')[0].innerHTML = html;
+  });
+}
+
+el('genTs').addEventListener('click', function(){
+  var emp = Number(el('tsEmp').value);
+  if (!emp) { say('tsMsg','Add an employee first.', true); return; }
+  var body = { employee: emp, start_date: el('tsStart').value, end_date: el('tsEnd').value };
+  api('/api/openroster/timesheets/generate', { method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify(body) })
+    .then(function(r){ say('tsMsg','Regular '+r.regular+' h · Overtime '+r.overtime+' h'); return loadTimesheets(); })
+    .catch(function(e){ say('tsMsg', e.message, true); });
+});
+
+loadEmployees().then(loadTimesheets).catch(function(e){ say('empMsg','Load failed: '+e.message, true); });
+</script>
+</body></html>
+"""
