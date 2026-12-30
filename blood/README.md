@@ -21,6 +21,41 @@ business rules so they can be compiled, tested and reasoned about on their own.
 Date math uses Howard Hinnant's civil-date algorithms (days-from-civil), so
 `add_days`/`weekday` work without a date library.
 
+## HTTP + SQLite layer
+
+`server.blood` runs the API on `pkg/http` with `sql.sqlite` storage — the Blood
+stand-in for the PocketBase routes. One binary, no external services.
+
+```sh
+export PATH="$HOME/.blood/bin:$PATH"
+cd blood
+blood build openroster.server.main -o ./openroster
+./openroster            # listens on :8080, creates ./openroster.db (WAL)
+```
+
+Endpoints (JSON):
+
+| Method | Path | Notes |
+| --- | --- | --- |
+| GET | `/health` | `{ok, service}` |
+| GET | `/api/openroster/employees` | list employees |
+| POST | `/api/openroster/employees` | create: `{first_name, last_name, pay_rate, pay_type?, max_weekly_hours?}` |
+| POST | `/api/openroster/clock` | punch: `{employee, kind: in\|out\|break_start\|break_end, punched_at, client_id?}` |
+| GET | `/api/openroster/punches/{employee}` | punch list, oldest first |
+| POST | `/api/openroster/timesheets/generate` | `{employee, start_date, end_date, daily_limit?, weekly_limit?, week_starts_on?}` → computes hours from punches (daily→weekly overtime), stores a draft timesheet, returns `{regular, overtime}` |
+| GET | `/api/openroster/timesheets` | stored timesheets |
+
+Modules:
+
+| File | Purpose |
+| --- | --- |
+| `db.blood` | SQLite DDL (`companies`, `employees`, `punches`, `shifts`, `time_off_requests`, `pay_rates`, `payroll_rules`, `timesheets`) + idempotent `migrate()` |
+| `store.blood` | typed queries (`sql.Row`) for employees, punches, timesheets |
+| `server.blood` | `@derive(http.Api)` service `Roster`, `Roster.Live` layer over `sql.Db`, `main` (opens `openroster.db`, runs the migration, serves on `ANY_ADDR:8080`) |
+
+`main` provides `std.sys.Host`, `sql.sqlite.Open("openroster.db", .{})`, `Roster.Live` and
+`Roster.Http.App`. No auth yet — the PocketBase auth rules are not ported.
+
 ## Run the Blood tests
 
 ```sh
@@ -32,9 +67,9 @@ blood check
 
 30 tests mirror the original `tests/lib.test.cjs` expectations.
 
-## Not ported (needs a runtime, not pure logic)
+## Not ported yet
 
-- PocketBase storage + auth (§ `pb_hooks`): records, filters, migrations.
-- HTTP routes (`pkg/http` equivalents of the 35 `/api/openroster/*` routes).
+- Auth (users, roles, kiosk device auth) — the API endpoints are open.
+- Remaining routes: swaps, pay periods generate, payroll preview/run, PTO, shifts, demand.
 - Kiosk PIN hashing + pepper chain + lockout state (`std.crypto` in Blood is unaudited pre-alpha).
-- Notification/email sending and the Next.js UI.
+- Notifications/email and the Next.js UI.

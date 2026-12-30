@@ -1,0 +1,139 @@
+// OpenRoster HTTP API on pkg/http + sqlite storage (replaces the PocketBase routes and
+// the Next.js app's data layer with a single Blood binary).
+namespace openroster.server
+
+@derive(std.Json)
+pub struct Health {
+    ok: bool
+    service: str
+}
+
+@derive(std.Json)
+pub struct EmployeeDraft {
+    first_name: str
+    last_name: str
+    pay_type: str = "hourly"
+    pay_rate: f64
+    max_weekly_hours: f64 = 40.0
+}
+
+@derive(std.Json)
+pub struct ClockBody {
+    employee: i64
+    kind: str
+    punched_at: str
+    client_id: str = ""
+}
+
+@derive(std.Json)
+pub struct Summary {
+    regular: f64
+    overtime: f64
+}
+
+@derive(std.Json)
+pub struct TimesheetRequest {
+    employee: i64
+    start_date: str
+    end_date: str
+    daily_limit: f64 = 8.0
+    weekly_limit: f64 = 40.0
+    week_starts_on: u64 = 1
+    rounding_minutes: f64 = 0.0
+}
+
+/// API errors → HTTP status.
+pub enum ApiError {
+    Db
+    Bad
+}
+
+impl http.Status for ApiError {
+    fn status(e: ApiError) -> u16 {
+        match e {
+            .Db => 500
+            .Bad => 400
+        }
+    }
+}
+
+@derive(http.Api)
+pub service Roster {
+    @http.get(path: "/health")
+    fn health() -> Health
+
+    @http.get(path: "/api/openroster/employees")
+    fn employees() -> Vec<openroster.store.Employee> fails { ApiError }
+
+    @http.post(path: "/api/openroster/employees", status: 201)
+    fn add_employee(body: EmployeeDraft) -> openroster.store.Employee fails { ApiError }
+
+    @http.post(path: "/api/openroster/clock", status: 201)
+    fn clock(body: ClockBody) -> openroster.store.Punch fails { ApiError }
+
+    @http.get(path: "/api/openroster/punches/{employee}")
+    fn punches(employee: i64) -> Vec<openroster.store.Punch> fails { ApiError }
+
+    @http.get(path: "/api/openroster/timesheets")
+    fn timesheets() -> Vec<openroster.store.TimesheetRow> fails { ApiError }
+
+    @http.post(path: "/api/openroster/timesheets/generate", status: 201)
+    fn generate_body(body: TimesheetRequest) -> Summary fails { ApiError }
+}
+
+layer Roster.Live: Roster needs { sql.Db } {
+    fn health() -> Health {
+        Health { ok: true, service: "openroster" }
+    }
+
+    fn employees() -> Vec<openroster.store.Employee> fails { ApiError } {
+        try { openroster.store.list_employees()? } catch { _ => fail ApiError.Db }
+    }
+
+    fn add_employee(body: EmployeeDraft) -> openroster.store.Employee fails { ApiError } {
+        try {
+            openroster.store.add_employee(body.first_name, body.last_name, body.pay_type, body.pay_rate, body.max_weekly_hours)?
+        } catch { _ => fail ApiError.Db }
+    }
+
+    fn clock(body: ClockBody) -> openroster.store.Punch fails { ApiError } {
+        try {
+            openroster.store.add_punch(body.employee, body.kind, body.punched_at, body.client_id)?
+        } catch { _ => fail ApiError.Db }
+    }
+
+    fn punches(employee: i64) -> Vec<openroster.store.Punch> fails { ApiError } {
+        try { openroster.store.punches_for(employee)? } catch { _ => fail ApiError.Db }
+    }
+
+    fn timesheets() -> Vec<openroster.store.TimesheetRow> fails { ApiError } {
+        try { openroster.store.list_timesheets()? } catch { _ => fail ApiError.Db }
+    }
+
+    fn generate_body(body: TimesheetRequest) -> Summary fails { ApiError } {
+        let rows = try { openroster.store.punches_for(body.employee)? } catch { _ => fail ApiError.Db }
+        let punches: Vec<openroster.punches.Punch> = []
+        for r in rows.view_of() { punches.push(openroster.punches.Punch { kind: r.kind.clone(), punched_at: r.punched_at.clone() }) }
+        let no_shifts: Vec<openroster.punches.ShiftSpan> = []
+        let no_zone: Vec<i64> = []
+        let by_day = try {
+            openroster.punches.worked_minutes_by_day(punches, body.start_date, body.end_date, body.rounding_minutes, no_zone, no_shifts)?
+        } catch { _ => fail ApiError.Bad }
+        let ts = try {
+            openroster.timesheet.compute_timesheet_hours(by_day, body.daily_limit, body.weekly_limit, body.week_starts_on)?
+        } catch { _ => fail ApiError.Bad }
+        let week = try { openroster.dates.week_start_date(body.start_date, body.week_starts_on)? } catch { _ => fail ApiError.Bad }
+        try {
+            let _ = openroster.store.add_timesheet(body.employee, week, ts.regular, ts.overtime, 0.0)?
+        } catch { _ => fail ApiError.Db }
+        Summary { regular: ts.regular, overtime: ts.overtime }
+    }
+}
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error } {
+    provide { std.sys.Host, sql.sqlite.Open("openroster.db", .{}), Roster.Live, Roster.Http.App } {
+        openroster.db.migrate()?
+        std.sys.Stdio.eprintln("openroster listening on :8080")
+        http.serve_with(8080, http.ServeOptions { addr: http.ANY_ADDR }, { _ => .Continue })?
+    }
+}

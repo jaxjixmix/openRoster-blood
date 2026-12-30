@@ -1,0 +1,76 @@
+// SQLite-backed storage for the OpenRoster Blood API.
+namespace openroster.store
+
+@derive(sql.Row, std.Json)
+pub struct Employee {
+    pub id: i64
+    pub first_name: str
+    pub last_name: str
+    pub pay_type: str
+    pub pay_rate: f64
+    pub status: str
+    pub termination_date: str
+    pub max_weekly_hours: f64
+}
+
+@derive(sql.Row, std.Json)
+pub struct Punch {
+    pub id: i64
+    pub employee: i64
+    pub kind: str
+    pub punched_at: str
+    pub client_id: str
+}
+
+@derive(sql.Row, std.Json)
+pub struct TimesheetRow {
+    pub id: i64
+    pub employee: i64
+    pub week_start: str
+    pub regular: f64
+    pub overtime: f64
+    pub pto: f64
+    pub status: str
+}
+
+pub fn list_employees() -> Vec<Employee> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<Employee>(
+        "SELECT id, first_name, last_name, pay_type, pay_rate, status, termination_date, max_weekly_hours FROM employees ORDER BY id",
+        [],
+    )?
+}
+
+pub fn add_employee(first_name: str, last_name: str, pay_type: str, pay_rate: f64, max_weekly_hours: f64) -> Employee needs { sql.Db } fails { sql.Error } {
+    sql.returning_one<Employee>(
+        "INSERT INTO employees (first_name, last_name, pay_type, pay_rate, max_weekly_hours) VALUES (?, ?, ?, ?, ?) RETURNING id, first_name, last_name, pay_type, pay_rate, status, termination_date, max_weekly_hours",
+        [sql.text(first_name), sql.text(last_name), sql.text(pay_type), sql.real(pay_rate), sql.real(max_weekly_hours)],
+    )?
+}
+
+pub fn add_punch(employee: i64, kind: str, punched_at: str, client_id: str) -> Punch needs { sql.Db } fails { sql.Error } {
+    sql.returning_one<Punch>(
+        "INSERT INTO punches (employee, kind, punched_at, client_id) VALUES (?, ?, ?, ?) RETURNING id, employee, kind, punched_at, client_id",
+        [sql.int(employee), sql.text(kind), sql.text(punched_at), sql.text(client_id)],
+    )?
+}
+
+pub fn punches_for(employee: i64) -> Vec<Punch> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<Punch>(
+        "SELECT id, employee, kind, punched_at, client_id FROM punches WHERE employee = ? ORDER BY punched_at, id",
+        [sql.int(employee)],
+    )?
+}
+
+pub fn add_timesheet(employee: i64, week_start: str, regular: f64, overtime: f64, pto: f64) -> TimesheetRow needs { sql.Db } fails { sql.Error } {
+    sql.returning_one<TimesheetRow>(
+        "INSERT INTO timesheets (employee, week_start, regular, overtime, pto) VALUES (?, ?, ?, ?, ?) RETURNING id, employee, week_start, regular, overtime, pto, status",
+        [sql.int(employee), sql.text(week_start), sql.real(regular), sql.real(overtime), sql.real(pto)],
+    )?
+}
+
+pub fn list_timesheets() -> Vec<TimesheetRow> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<TimesheetRow>(
+        "SELECT id, employee, week_start, regular, overtime, pto, status FROM timesheets ORDER BY week_start DESC, employee",
+        [],
+    )?
+}

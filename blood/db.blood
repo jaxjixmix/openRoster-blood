@@ -1,0 +1,78 @@
+// SQLite schema and one-shot migration for the OpenRoster Blood service.
+namespace openroster.db
+
+pub const SCHEMA: str = """
+CREATE TABLE IF NOT EXISTS companies (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL DEFAULT 'OpenRoster',
+  pay_frequency TEXT NOT NULL DEFAULT 'biweekly',
+  overtime_multiplier REAL NOT NULL DEFAULT 1.5,
+  week_start INTEGER NOT NULL DEFAULT 1
+);
+CREATE TABLE IF NOT EXISTS employees (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  first_name TEXT NOT NULL DEFAULT '',
+  last_name TEXT NOT NULL DEFAULT '',
+  pay_type TEXT NOT NULL DEFAULT 'hourly',
+  pay_rate REAL NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'active',
+  termination_date TEXT NOT NULL DEFAULT '',
+  max_weekly_hours REAL NOT NULL DEFAULT 40
+);
+CREATE TABLE IF NOT EXISTS punches (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  employee INTEGER NOT NULL,
+  kind TEXT NOT NULL,
+  punched_at TEXT NOT NULL,
+  client_id TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS shifts (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  employee INTEGER NOT NULL,
+  starts_at TEXT NOT NULL,
+  ends_at TEXT NOT NULL,
+  local_date TEXT NOT NULL DEFAULT '',
+  local_start TEXT NOT NULL DEFAULT '',
+  local_end TEXT NOT NULL DEFAULT '',
+  break_minutes REAL NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS time_off_requests (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  employee INTEGER NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending',
+  kind TEXT NOT NULL DEFAULT 'vacation',
+  start_date TEXT NOT NULL,
+  end_date TEXT NOT NULL,
+  hours REAL NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS pay_rates (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  employee INTEGER NOT NULL,
+  effective_from TEXT NOT NULL,
+  pay_rate REAL NOT NULL,
+  pay_type TEXT NOT NULL DEFAULT 'hourly'
+);
+CREATE TABLE IF NOT EXISTS payroll_rules (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL DEFAULT '',
+  kind TEXT NOT NULL DEFAULT '',
+  calc TEXT NOT NULL DEFAULT 'percent',
+  rate REAL NOT NULL DEFAULT 0,
+  applies_to TEXT NOT NULL DEFAULT 'gross',
+  employer INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS timesheets (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  employee INTEGER NOT NULL,
+  week_start TEXT NOT NULL,
+  regular REAL NOT NULL DEFAULT 0,
+  overtime REAL NOT NULL DEFAULT 0,
+  pto REAL NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'draft'
+);
+"""
+
+/// Runs the schema migration. Idempotent.
+pub fn migrate() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script(SCHEMA)?
+}
