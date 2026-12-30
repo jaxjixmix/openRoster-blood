@@ -9,6 +9,13 @@ pub struct Health {
 }
 
 @derive(std.Json)
+pub struct Index {
+    service: str
+    version: str
+    endpoints: Vec<str>
+}
+
+@derive(std.Json)
 pub struct EmployeeDraft {
     first_name: str
     last_name: str
@@ -59,6 +66,9 @@ impl http.Status for ApiError {
 
 @derive(http.Api)
 pub service Roster {
+    @http.get(path: "/")
+    fn index() -> Index
+
     @http.get(path: "/health")
     fn health() -> Health
 
@@ -82,6 +92,17 @@ pub service Roster {
 }
 
 layer Roster.Live: Roster needs { sql.Db } {
+    fn index() -> Index {
+        let eps: Vec<str> = []
+        eps.push("GET /health")
+        eps.push("GET|POST /api/openroster/employees")
+        eps.push("POST /api/openroster/clock")
+        eps.push("GET /api/openroster/punches/{employee}")
+        eps.push("POST /api/openroster/timesheets/generate")
+        eps.push("GET /api/openroster/timesheets")
+        Index { service: "openroster", version: "0.1.0", endpoints: eps }
+    }
+
     fn health() -> Health {
         Health { ok: true, service: "openroster" }
     }
