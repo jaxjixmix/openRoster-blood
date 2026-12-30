@@ -148,3 +148,36 @@ test "round2 halves away from zero" {
     assert round2(2.345) == 2.35
     assert round2(0.1 + 0.2) == 0.3
 }
+
+fn two_digits(value: str, at: u64) -> i64 fails { DateError } {
+    let a = digit(value.byte(at))
+    let b = digit(value.byte(at + 1))
+    if a == 255 || b == 255 { fail .Bad }
+    (a * 10 + b).to_i64()
+}
+
+/// Parses a PocketBase-style timestamp ("YYYY-MM-DD HH:MM:SS.sssZ" or ISO "T") to Unix milliseconds.
+pub fn to_ms(value: str) -> i64 fails { DateError } {
+    let d = parse_date(value)?
+    let base = days_from_civil(d) * 86400000
+    if value.len() < 19 { return base }
+    let hh = two_digits(value, 11)?
+    let mm = two_digits(value, 14)?
+    let ss = two_digits(value, 17)?
+    let mut_ms = 0
+    if value.len() >= 23 { mut_ms = two_digits(value, 20)? }
+    base + hh * 3600000 + mm * 60000 + ss * 1000 + mut_ms
+}
+
+/// True when [start_a, end_a) and [start_b, end_b) overlap.
+pub fn overlaps(start_a: i64, end_a: i64, start_b: i64, end_b: i64) -> bool {
+    start_a < end_b && end_a > start_b
+}
+
+test "timestamps parse to Unix milliseconds" {
+    assert to_ms("2026-11-02 09:00:00.000Z")? == 1793610000000
+    assert to_ms("1970-01-01 00:00:00.000Z")? == 0
+    assert to_ms("2026-11-02")? == 1793577600000
+    assert overlaps(0, 10, 5, 20)
+    assert !overlaps(0, 10, 10, 20)
+}

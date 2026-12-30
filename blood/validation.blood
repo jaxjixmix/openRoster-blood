@@ -1,0 +1,149 @@
+// Schedule validation + misc helpers ported from OpenRoster's PocketBase hooks
+// (pb/pb_hooks/lib.js: certificationError, shiftAssignmentError, distanceMeters, paidLeaveByDay).
+namespace openroster.validation
+
+@derive(Eq)
+pub struct CertRow {
+    certification: str
+    expires_at: str
+}
+
+@derive(Eq)
+pub struct Position {
+    required_certifications: Vec<str>
+    names: Map<str, str>
+}
+
+/// Missing or expired certification message, or None when everything is valid.
+/// Mirrors certificationError(app, employeeId, positionId).
+pub fn certification_error(position: Position, certs: Vec<CertRow>, today: str) -> Option<str> {
+    for required_id in position.required_certifications.view_of() {
+        let valid = false
+        for row in certs.view_of() {
+            if row.certification == required_id {
+                if row.expires_at.is_empty() || openroster.pay.date_part(row.expires_at) >= today { valid = true }
+            }
+        }
+        if !valid {
+            let name = position.names.lookup(required_id) ?? "certification"
+            return .Some("Missing or expired certification: ${name}.")
+        }
+    }
+    .None
+}
+
+@derive(Eq)
+pub struct ShiftCheck {
+    local_date: str
+    local_start: str
+    local_end: str
+    starts_at: str
+    ends_at: str
+    break_minutes: f64
+}
+
+@derive(Eq)
+pub struct EmployeeCheck {
+    status: str
+    termination_date: str
+    max_weekly_hours: f64
+}
+
+/// Validation used when assigning a shift. Mirrors shiftAssignmentError(...) with the
+/// database lookups hoisted into arguments.
+pub fn shift_assignment_error(
+    employee: EmployeeCheck,
+    shift: ShiftCheck,
+    on_leave: bool,
+    cert_error: Option<str>,
+    windows: Vec<openroster.timesheet.Window>,
+    week_shifts: Vec<ShiftCheck>,
+    week_starts_on: u64,
+    now_ms: i64,
+) -> Option<str> fails { openroster.dates.DateError } {
+    let date = openroster.pay.date_part(shift.local_date)
+    let last_day = openroster.pay.date_part(employee.termination_date)
+    if employee.status != "active" && (if last_day.is_empty() { openroster.dates.to_ms(shift.starts_at)? > now_ms } else { date > last_day }) {
+        return .Some("This person is no longer active, so they can't be given this shift.")
+    }
+    if cert_error is .Some(e) { return .Some(e.clone()) }
+    if on_leave { return .Some("This employee has approved time off on that day.") }
+    if windows.len() > 0 && !shift.local_start.is_empty() && !shift.local_end.is_empty() {
+        let weekday = openroster.dates.weekday(date)?
+        let covered = openroster.timesheet.availability_covers(windows, weekday, openroster.dates.minutes_of_day(shift.local_start), openroster.dates.minutes_of_day(shift.local_end))
+        if !covered { return .Some("The employee is not available for this shift window.") }
+    }
+    let week_start = openroster.dates.week_start_date(date, week_starts_on)?
+    let scheduled: f64 = 0.0
+    for row in week_shifts.view_of() {
+        let start = openroster.dates.to_ms(row.starts_at)?
+        let end = openroster.dates.to_ms(row.ends_at)?
+        scheduled += std.f64.max(0.0, (end - start).to_f64() / 3600000.0 - row.break_minutes / 60.0)
+    }
+    let shift_hours = std.f64.max(0.0, (openroster.dates.to_ms(shift.ends_at)? - openroster.dates.to_ms(shift.starts_at)?).to_f64() / 3600000.0 - shift.break_minutes / 60.0)
+    let max_hours = if employee.max_weekly_hours > 0.0 { employee.max_weekly_hours } else { 40.0 }
+    if scheduled + shift_hours > max_hours {
+        return .Some("This shift would exceed the employee's weekly hour cap (${max_hours}h).")
+    }
+    .None
+}
+
+/// Great-circle distance in metres (haversine).
+pub fn distance_meters(lat1: f64, lng1: f64, lat2: f64, lng2: f64) -> f64 {
+    let earth: f64 = 6371000.0
+    let rad: f64 = std.f64.PI / 180.0
+    let d_lat = (lat2 - lat1) * rad
+    let d_lng = (lng2 - lng1) * rad
+    let a = std.f64.sin(d_lat / 2.0) * std.f64.sin(d_lat / 2.0) +
+        std.f64.cos(lat1 * rad) * std.f64.cos(lat2 * rad) * std.f64.sin(d_lng / 2.0) * std.f64.sin(d_lng / 2.0)
+    std.f64.round(earth * 2.0 * std.f64.atan2(std.f64.sqrt(a), std.f64.sqrt(1.0 - a)))
+}
+
+/// Paid leave hours per day inside a period, so leave across two weeks is not paid twice.
+pub fn paid_leave_by_day(
+    kind: str,
+    start_date: str,
+    end_date: str,
+    hours: f64,
+    range_start: str,
+    range_end: str,
+) -> Map<str, f64> fails { openroster.dates.DateError } {
+    let by_day: Map<str, f64> = Map.new()
+    if kind == "unpaid" { return by_day }
+    let days = openroster.timesheet.leave_days(start_date, end_date)?
+    for d in days.view_of() {
+        if d >= range_start && d <= range_end {
+            by_day.insert(d.clone(), hours / days.len().to_f64())
+        }
+    }
+    by_day
+}
+
+test "certification_error reports a missing certification" {
+    let names: Map<str, str> = Map.new()
+    names.insert("c1", "Food Safety")
+    let req: Vec<str> = []
+    req.push("c1")
+    let pos = Position { required_certifications: req.clone(), names: names }
+    let certs: Vec<CertRow> = []
+    let err = certification_error(pos, certs, "2026-11-02")
+    assert err.is_some()
+    let certs2: Vec<CertRow> = []
+    certs2.push(CertRow { certification: "c1", expires_at: "2026-12-01 00:00:00.000Z" })
+    let pos2 = Position { required_certifications: req.clone(), names: Map.new() }
+    assert certification_error(pos2, certs2, "2026-11-02").is_none()
+}
+
+test "distance_meters is in metres" {
+    assert distance_meters(37.7955, -122.3937, 37.7955, -122.3937) == 0.0
+    let one_degree = distance_meters(0.0, 0.0, 0.0, 1.0)
+    assert one_degree > 110000.0 && one_degree < 112000.0
+}
+
+test "paid_leave_by_day splits hours across leave days in range" {
+    let m = paid_leave_by_day("vacation", "2026-11-02", "2026-11-04", 24.0, "2026-11-01", "2026-11-07")?
+    assert (m.lookup("2026-11-02") ?? -1.0) == 8.0
+    assert m.len() == 3
+    let unpaid = paid_leave_by_day("unpaid", "2026-11-02", "2026-11-04", 24.0, "2026-11-01", "2026-11-07")?
+    assert unpaid.len() == 0
+}

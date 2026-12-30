@@ -1,7 +1,7 @@
 # OpenRoster — Blood rewrite (experimental)
 
-This is a copy of the OpenRoster repository with its core roster/timesheet domain
-logic **rewritten in [Blood](https://blood-lang.org)** (`blood-lang`, v0.0.26).
+This is a copy of the OpenRoster repository with its roster/timesheet/payroll
+domain logic **rewritten in [Blood](https://blood-lang.org)** (`blood-lang`, v0.0.26).
 
 Everything else (Next.js web app, PocketBase hooks/migrations, docs) is the
 original code, untouched — the Blood package is a parallel port of the pure
@@ -11,8 +11,11 @@ business rules so they can be compiled, tested and reasoned about on their own.
 
 | Blood module | Ported from | Functions |
 | --- | --- | --- |
-| `blood/dates.blood` | `pb/pb_hooks/lib.js`, `web/src/lib/dates.ts` | `parse_date`, `format_date`, `add_days`, `weekday`, `week_start_date`, `week_key`, `minutes_of_day`, `round2`, `last_day_of_month` |
-| `blood/timesheet.blood` | `pb/pb_hooks/lib.js` | `compute_timesheet_hours` (daily → weekly overtime split), `round_minutes`, `leave_days`, `availability_covers` |
+| `blood/dates.blood` | `lib.js`, `web/src/lib/dates.ts` | `parse_date`, `format_date`, `add_days`, `weekday`, `week_start_date`, `week_key`, `minutes_of_day`, `round2`, `last_day_of_month`, `to_ms`, `overlaps` |
+| `blood/timesheet.blood` | `lib.js` | `compute_timesheet_hours` (daily then weekly overtime), `round_minutes`, `leave_days`, `availability_covers`, `Window` |
+| `blood/pay.blood` | `lib.js`, `web/src/lib/rates.ts` | `rate_on`, `pay_lines`, `usual_hours`, `build_stub` (stub lines, tax/deduction rules, employer taxes), `generate_pay_periods` (weekly/biweekly/semimonthly/monthly) |
+| `blood/punches.blood` | `lib.js`, `web/src/lib/punches.ts` | `current_punches`, `worked_ms`, `worked_minutes`, `worked_minutes_by_day` (punch pairing, breaks, rounding, shift day attribution), `shift_date` |
+| `blood/validation.blood` | `lib.js` | `certification_error`, `shift_assignment_error` (inactive/leave/availability/weekly cap), `distance_meters`, `paid_leave_by_day` |
 
 Date math uses Howard Hinnant's civil-date algorithms (days-from-civil), so
 `add_days`/`weekday` work without a date library.
@@ -26,16 +29,11 @@ blood test
 blood check
 ```
 
-11 tests, mirroring the original `tests/lib.test.cjs` expectations
-(daily overtime before weekly overtime, weekly cap conversion, availability
-windows incl. overnight shifts, leave-day weekday filtering).
+26 tests mirror the original `tests/lib.test.cjs` expectations.
 
-## Still to port (the rest of the domain)
+## Not ported (needs a runtime, not pure logic)
 
-- `buildStub` (pay stub lines, tax/deduction rule application, employer taxes)
-- `workedMinutesByDay` (punch pairing → daily worked minutes)
-- `generatePayPeriods` (weekly / biweekly / semimonthly / monthly calendars)
-- `rateOn` / `payLines` (rate history per day)
-- `certificationError`, `shiftAssignmentError` (schedule validation)
-- HTTP layer: `pkg/http` routes replacing the PocketBase `pb_hooks` endpoints
-- Storage: `pkg/sql` + `sql.sqlite` replacing PocketBase collections
+- PocketBase storage + auth (§ `pb_hooks`): records, filters, migrations.
+- HTTP routes (`pkg/http` equivalents of the 35 `/api/openroster/*` routes).
+- Kiosk PIN hashing/pepper/lockout state (`std.crypto` in Blood is unaudited pre-alpha).
+- Notification/email sending and the Next.js UI.

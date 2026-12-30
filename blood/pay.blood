@@ -1,0 +1,441 @@
+// Pay stub + pay-period + rate-history math ported from OpenRoster's PocketBase hooks
+// (pb/pb_hooks/lib.js: buildStub, payLines, rateOn, usualHours, generatePayPeriods).
+namespace openroster.pay
+
+@derive(Copy, Eq)
+pub struct PayLine {
+    rate: f64
+    salary: bool
+    days: f64
+    regular: f64
+    overtime: f64
+    pto: f64
+    holiday: f64
+}
+
+@derive(Eq)
+pub struct Rule {
+    name: str
+    kind: str
+    calc: str
+    rate: f64
+    applies_to: str
+    employer: bool
+}
+
+@derive(Eq)
+pub struct Breakdown {
+    name: str
+    kind: str
+    calc: str
+    rate: f64
+    amount: f64
+    employer: bool
+}
+
+pub struct Stub {
+    employee: str
+    regular_hours: f64
+    overtime_hours: f64
+    pto_hours: f64
+    holiday_hours: f64
+    regular_pay: f64
+    overtime_pay: f64
+    pto_pay: f64
+    holiday_pay: f64
+    gross_pay: f64
+    employee_taxes: f64
+    employee_deductions: f64
+    employer_taxes: f64
+    net_pay: f64
+    breakdown: Vec<Breakdown>
+}
+
+@derive(Copy, Eq)
+pub struct Company {
+    overtime_multiplier: f64
+}
+
+@derive(Eq)
+pub struct Employee {
+    id: str
+    pay_rate: f64
+    pay_type: str
+}
+
+pub struct StubHours {
+    regular: f64
+    overtime: f64
+    pto: f64
+    holiday: f64
+    lines: Vec<PayLine>
+}
+
+@derive(Eq)
+pub struct PayRateRow {
+    effective_from: str
+    pay_rate: f64
+    pay_type: str
+}
+
+@derive(Copy, Eq)
+pub struct RateChoice {
+    rate: f64
+    salary: bool
+}
+
+@derive(Copy, Eq)
+pub struct Hours {
+    regular: f64
+    overtime: f64
+    pto: f64
+    holiday: f64
+}
+
+@derive(Eq)
+pub struct PayPeriod {
+    start: str
+    end: str
+    pay_date: str
+}
+
+/// date part of a PocketBase timestring ("YYYY-MM-DD HH:MM:SS.sssZ")
+pub fn date_part(value: str) -> str {
+    if value.len() >= 10 { value[0..10].clone() } else { value.clone() }
+}
+
+/// Rate in force on a day: last rate row effective on or before `day`, else the profile rate.
+pub fn rate_on(rows: Vec<PayRateRow>, employee: Employee, day: str) -> RateChoice {
+    let rate = employee.pay_rate
+    let salary = employee.pay_type == "salary"
+    if rows.len() > 0 {
+        rate = rows.view_of()[0].pay_rate
+        salary = rows.view_of()[0].pay_type == "salary"
+    }
+    for row in rows.view_of() {
+        if date_part(row.effective_from) <= date_part(day) {
+            rate = row.pay_rate
+            salary = row.pay_type == "salary"
+        }
+    }
+    RateChoice { rate: rate, salary: salary }
+}
+
+/// One pay line per rate in force across the period.
+pub fn pay_lines(
+    rows: Vec<PayRateRow>,
+    employee: Employee,
+    hours_by_day: Map<str, Hours>,
+    start_date: str,
+    end_date: str,
+    termination_date: str,
+) -> Vec<PayLine> fails { openroster.dates.DateError } {
+    let out: Vec<PayLine> = []
+    let last_day = date_part(termination_date)
+    let day_cursor: str = start_date.clone()
+    while day_cursor <= end_date {
+        let pay = rate_on(rows, employee, day_cursor)
+        // find or append the line for (salary, rate)
+        let found: i64 = -1
+        for i in 0..out.len() {
+            let l = out.view_of()[i]
+            if l.salary == pay.salary && l.rate == pay.rate { found = i.to_i64() }
+        }
+        if found < 0 {
+            out.push(PayLine { rate: pay.rate, salary: pay.salary, days: 0.0, regular: 0.0, overtime: 0.0, pto: 0.0, holiday: 0.0 })
+            found = (out.len() - 1).to_i64()
+        }
+        let idx = found.to_u64()
+        let line = out.view_of()[idx]
+        if pay.salary {
+            if last_day.is_empty() || day_cursor <= last_day {
+                out[idx] = PayLine { days: line.days + 1.0, ..line }
+            }
+        } else {
+            let worked = hours_by_day.lookup(day_cursor) ?? Hours { regular: 0.0, overtime: 0.0, pto: 0.0, holiday: 0.0 }
+            out[idx] = PayLine {
+                regular: line.regular + worked.regular,
+                overtime: line.overtime + worked.overtime,
+                pto: line.pto + worked.pto,
+                holiday: line.holiday + worked.holiday,
+                ..line
+            }
+        }
+        day_cursor = openroster.dates.add_days(day_cursor, 1)?
+    }
+    out
+}
+
+/// Usual hours on a holiday's weekday, from the four weeks before it.
+pub fn usual_hours(hours_by_date: Map<str, f64>, date: str, hire_date: str) -> f64 fails { openroster.dates.DateError } {
+    let days: Vec<str> = []
+    for back in [7i64, 14, 21, 28] {
+        let d = openroster.dates.add_days(date, 0 - back)?
+        if hire_date.is_empty() || d >= hire_date { days.push(d) }
+    }
+    let total = 0.0
+    let count = 0u64
+    for d in days.view_of() {
+        let h = hours_by_date.lookup(d) ?? 0.0
+        if h > 0.0 { total += h; count += 1 }
+    }
+    if count == 0 || count * 2 < days.len() { return 0.0 }
+    openroster.dates.round2(total / count.to_f64())
+}
+
+/// Pay stub from hours + rules. Mirrors buildStub(company, employee, hours, rules, periodDays).
+pub fn build_stub(
+    company: Company,
+    employee: Employee,
+    hours: StubHours,
+    rules: Vec<Rule>,
+    period_days: f64,
+) -> Stub {
+    let multiplier = if company.overtime_multiplier > 0.0 { company.overtime_multiplier } else { 1.5 }
+    let lines: Vec<PayLine> = []
+    if hours.lines.len() > 0 {
+        for l in hours.lines.view_of() { lines.push(l.clone()) }
+    } else {
+        lines.push(PayLine {
+            rate: employee.pay_rate,
+            salary: employee.pay_type == "salary",
+            days: if period_days > 0.0 { period_days } else { 1.0 },
+            regular: hours.regular,
+            overtime: hours.overtime,
+            pto: hours.pto,
+            holiday: hours.holiday,
+        })
+    }
+
+    let regular_hours = 0.0
+    let overtime_hours = 0.0
+    let pto_hours = 0.0
+    let holiday_hours = 0.0
+    for l in lines.view_of() {
+        regular_hours += l.regular
+        overtime_hours += l.overtime
+        pto_hours += l.pto
+        holiday_hours += l.holiday
+    }
+    let total_hours = openroster.dates.round2(regular_hours + overtime_hours + pto_hours + holiday_hours)
+
+    let regular_sum = 0.0
+    let overtime_sum = 0.0
+    let pto_sum = 0.0
+    let holiday_sum = 0.0
+    for l in lines.view_of() {
+        if l.salary {
+            regular_sum += (l.rate / 365.0) * l.days
+        } else {
+            regular_sum += l.regular * l.rate
+            overtime_sum += l.overtime * l.rate * multiplier
+            pto_sum += l.pto * l.rate
+            holiday_sum += l.holiday * l.rate
+        }
+    }
+    let regular_pay = openroster.dates.round2(regular_sum)
+    let overtime_pay = openroster.dates.round2(overtime_sum)
+    let pto_pay = openroster.dates.round2(pto_sum)
+    let holiday_pay = openroster.dates.round2(holiday_sum)
+    let gross = openroster.dates.round2(regular_pay + overtime_pay + pto_pay + holiday_pay)
+
+    let taxes = 0.0
+    let deductions = 0.0
+    let employer_taxes = 0.0
+    let breakdown: Vec<Breakdown> = []
+    for rule in rules.view_of() {
+        let applies_to = if rule.applies_to.is_empty() { "gross" } else { rule.applies_to }
+        let amount = 0.0
+        if rule.calc == "percent" {
+            let base = if applies_to == "regular" { regular_pay } else if applies_to == "total_hours" { total_hours } else { gross }
+            amount = base * (rule.rate / 100.0)
+        } else if rule.calc == "fixed_per_hour" {
+            amount = total_hours * rule.rate
+        } else {
+            amount = rule.rate
+        }
+        amount = openroster.dates.round2(amount)
+        if amount != 0.0 {
+            if rule.employer {
+                employer_taxes = openroster.dates.round2(employer_taxes + amount)
+            } else if rule.kind == "federal_tax" || rule.kind == "state_tax" || rule.kind == "social_security" || rule.kind == "medicare" {
+                taxes = openroster.dates.round2(taxes + amount)
+            } else {
+                deductions = openroster.dates.round2(deductions + amount)
+            }
+            breakdown.push(Breakdown { name: rule.name.clone(), kind: rule.kind.clone(), calc: rule.calc.clone(), rate: rule.rate, amount: amount, employer: rule.employer })
+        }
+    }
+
+    let net = openroster.dates.round2(std.f64.max(0.0, gross - taxes - deductions))
+    Stub {
+        employee: employee.id.clone(),
+        regular_hours: openroster.dates.round2(regular_hours),
+        overtime_hours: openroster.dates.round2(overtime_hours),
+        pto_hours: openroster.dates.round2(pto_hours),
+        holiday_hours: openroster.dates.round2(holiday_hours),
+        regular_pay: regular_pay,
+        overtime_pay: overtime_pay,
+        pto_pay: pto_pay,
+        holiday_pay: holiday_pay,
+        gross_pay: gross,
+        employee_taxes: taxes,
+        employee_deductions: deductions,
+        employer_taxes: employer_taxes,
+        net_pay: net,
+        breakdown: breakdown,
+    }
+}
+
+fn push_period(mut periods: Vec<PayPeriod>, start: str, end: str, pay_offset: i64, from: str, to: str) fails { openroster.dates.DateError } {
+    if end < from || start > to { return }
+    let pay_date = openroster.dates.add_days(end, pay_offset)?
+    periods.push(PayPeriod { start: start.clone(), end: end.clone(), pay_date: pay_date })
+}
+
+/// Pay-period calendar: weekly, biweekly, semimonthly or monthly.
+/// Mirrors generatePayPeriods(frequency, from, to, weekStartsOn, payOffset).
+pub fn generate_pay_periods(
+    frequency: str,
+    from: str,
+    to: str,
+    week_starts_on: u64,
+    pay_offset: i64,
+) -> Vec<PayPeriod> fails { openroster.dates.DateError } {
+    let periods: Vec<PayPeriod> = []
+
+    if frequency == "monthly" || frequency == "semimonthly" {
+        let f = openroster.dates.parse_date(from)?
+        let cursor = openroster.dates.Date { year: f.year, month: f.month, day: 1 }
+        let limit = openroster.dates.parse_date(to)?
+        let limit_days = openroster.dates.days_from_civil(limit)
+        let mut_days = openroster.dates.days_from_civil(cursor)
+        while mut_days <= limit_days {
+            let c = openroster.dates.civil_from_days(mut_days)
+            let first = "${openroster.dates.pad4(c.year)}-${openroster.dates.pad2(c.month)}-01"
+            let last = "${openroster.dates.pad4(c.year)}-${openroster.dates.pad2(c.month)}-${openroster.dates.pad2(openroster.dates.last_day_of_month(c.year, c.month))}"
+            if frequency == "monthly" {
+                push_period(mut periods, first, last, pay_offset, from, to)?
+            } else {
+                let mid = "${openroster.dates.pad4(c.year)}-${openroster.dates.pad2(c.month)}-15"
+                let midnext = "${openroster.dates.pad4(c.year)}-${openroster.dates.pad2(c.month)}-16"
+                push_period(mut periods, first, mid, pay_offset, from, to)?
+                push_period(mut periods, midnext, last, pay_offset, from, to)?
+            }
+            let ny = if c.month == 12 { c.year + 1 } else { c.year }
+            let nm = if c.month == 12 { 1 } else { c.month + 1 }
+            mut_days = openroster.dates.days_from_civil(openroster.dates.Date { year: ny, month: nm, day: 1 })
+        }
+        return periods
+    }
+
+    let step = if frequency == "weekly" { 7i64 } else { 14i64 }
+    let start = openroster.dates.week_start_date(from, week_starts_on)?
+    let current = start
+    while current <= to {
+        let end = openroster.dates.add_days(current, step - 1)?
+        if end >= from {
+            push_period(mut periods, current, end, pay_offset, from, to)?
+        }
+        current = openroster.dates.add_days(current, step)?
+    }
+    periods
+}
+
+test "hourly stub pays regular, overtime and PTO" {
+    let stub = build_stub(
+        Company { overtime_multiplier: 1.5 },
+        Employee { id: "emp", pay_rate: 20.0, pay_type: "hourly" },
+        StubHours { regular: 40.0, overtime: 5.0, pto: 2.0, holiday: 0.0, lines: [] },
+        [],
+        14.0,
+    )
+    assert stub.regular_pay == 800.0
+    assert stub.overtime_pay == 150.0
+    assert stub.pto_pay == 40.0
+    assert stub.gross_pay == 990.0
+    assert stub.net_pay == 990.0
+}
+
+test "rules split employee taxes, deductions and employer cost" {
+    let rules: Vec<Rule> = []
+    rules.push(Rule { name: "Federal", kind: "federal_tax", calc: "percent", rate: 10.0, applies_to: "gross", employer: false })
+    rules.push(Rule { name: "Health", kind: "health", calc: "fixed_per_period", rate: 50.0, applies_to: "gross", employer: false })
+    rules.push(Rule { name: "Employer SS", kind: "social_security", calc: "percent", rate: 6.2, applies_to: "gross", employer: true })
+    let stub = build_stub(
+        Company { overtime_multiplier: 1.5 },
+        Employee { id: "emp", pay_rate: 20.0, pay_type: "hourly" },
+        StubHours { regular: 40.0, overtime: 0.0, pto: 0.0, holiday: 0.0, lines: [] },
+        rules,
+        14.0,
+    )
+    assert stub.gross_pay == 800.0
+    assert stub.employee_taxes == 80.0
+    assert stub.employee_deductions == 50.0
+    assert stub.employer_taxes == 49.6
+    assert stub.net_pay == 670.0
+    assert stub.breakdown.len() == 3
+}
+
+test "salary is prorated by calendar days" {
+    let salaried = Employee { id: "emp", pay_rate: 73000.0, pay_type: "salary" }
+    let two_weeks = build_stub(
+        Company { overtime_multiplier: 1.5 }, salaried,
+        StubHours { regular: 0.0, overtime: 0.0, pto: 0.0, holiday: 0.0, lines: [] }, [], 14.0)
+    let one_week = build_stub(
+        Company { overtime_multiplier: 1.5 }, salaried,
+        StubHours { regular: 0.0, overtime: 0.0, pto: 0.0, holiday: 0.0, lines: [] }, [], 7.0)
+    assert two_weeks.regular_pay == 2800.0
+    assert one_week.regular_pay == 1400.0
+    assert two_weeks.overtime_pay == 0.0
+}
+
+test "percent rules can apply to regular pay only" {
+    let rules: Vec<Rule> = []
+    rules.push(Rule { name: "Regular only", kind: "retirement", calc: "percent", rate: 5.0, applies_to: "regular", employer: false })
+    let stub = build_stub(
+        Company { overtime_multiplier: 1.5 },
+        Employee { id: "emp", pay_rate: 20.0, pay_type: "hourly" },
+        StubHours { regular: 10.0, overtime: 10.0, pto: 0.0, holiday: 0.0, lines: [] },
+        rules,
+        14.0,
+    )
+    assert stub.gross_pay == 500.0
+    assert stub.employee_deductions == 10.0
+}
+
+test "rate_on picks the last rate effective on or before the day" {
+    let rows: Vec<PayRateRow> = []
+    rows.push(PayRateRow { effective_from: "1970-01-01 00:00:00.000Z", pay_rate: 20.0, pay_type: "hourly" })
+    rows.push(PayRateRow { effective_from: "2026-02-18 00:00:00.000Z", pay_rate: 30.0, pay_type: "hourly" })
+    rows.push(PayRateRow { effective_from: "2026-03-01 00:00:00.000Z", pay_rate: 36500.0, pay_type: "salary" })
+    let now = Employee { id: "emp", pay_rate: 36500.0, pay_type: "salary" }
+    assert rate_on(rows, now, "2026-02-17 00:00:00.000Z").rate == 20.0
+    assert rate_on(rows, now, "2026-02-18").rate == 30.0
+    assert rate_on(rows, now, "2026-03-02").salary
+    let none: Vec<PayRateRow> = []
+    assert rate_on(none, Employee { id: "e", pay_rate: 25.0, pay_type: "hourly" }, "2026-01-01").rate == 25.0
+}
+
+test "pay period generation follows weekly, biweekly, semimonthly and monthly calendars" {
+    let weekly = generate_pay_periods("weekly", "2026-11-02", "2026-11-15", 1, 5)?
+    assert weekly.len() == 2
+    assert weekly[0].start == "2026-11-02" && weekly[0].end == "2026-11-08"
+    assert weekly[1].start == "2026-11-09" && weekly[1].end == "2026-11-15"
+
+    let biweekly = generate_pay_periods("biweekly", "2026-11-02", "2026-11-29", 1, 5)?
+    assert biweekly.len() == 2
+    assert biweekly[0].start == "2026-11-02" && biweekly[0].end == "2026-11-15"
+    assert biweekly[0].pay_date == "2026-11-20"
+    assert biweekly[1].start == "2026-11-16" && biweekly[1].end == "2026-11-29"
+
+    let semi = generate_pay_periods("semimonthly", "2026-11-01", "2026-11-30", 1, 5)?
+    assert semi.len() == 2
+    assert semi[0].start == "2026-11-01" && semi[0].end == "2026-11-15"
+    assert semi[1].start == "2026-11-16" && semi[1].end == "2026-11-30"
+
+    let monthly = generate_pay_periods("monthly", "2026-11-01", "2026-12-31", 1, 5)?
+    assert monthly.len() == 2
+    assert monthly[0].start == "2026-11-01" && monthly[0].end == "2026-11-30"
+    assert monthly[1].start == "2026-12-01" && monthly[1].end == "2026-12-31"
+}

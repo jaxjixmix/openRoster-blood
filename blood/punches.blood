@@ -1,0 +1,212 @@
+// Punch pairing and worked-time math ported from OpenRoster
+// (web/src/lib/punches.ts + pb/pb_hooks/lib.js: workedMinutesByDay).
+namespace openroster.punches
+
+@derive(Eq)
+pub struct Punch {
+    kind: str
+    punched_at: str
+}
+
+@derive(Eq)
+pub struct ShiftSpan {
+    starts_at: str
+    ends_at: str
+    local_date: str
+}
+
+const MS_DAY: i64 = 86400000
+const MS_HOUR: i64 = 3600000
+
+fn floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q }
+}
+
+/// Punches from the start of the open stretch (oldest first), plus any work still open
+/// when the day began. Mirrors currentPunches(punches, dayStartMs).
+pub fn current_punches(punches: Vec<Punch>, day_start_ms: i64) -> Vec<Punch> fails { openroster.dates.DateError } {
+    let first: i64 = -1
+    for i in 0..punches.len() {
+        let ts = openroster.dates.to_ms(punches.view_of()[i].punched_at)?
+        if ts >= day_start_ms { first = i.to_i64() }
+    }
+    if first < 0 { first = punches.len().to_i64() }
+    while first > 0 && punches.view_of()[first.to_u64() - 1].kind != "out" { first -= 1 }
+    punches.slice(first.to_u64(), punches.len())
+}
+
+/// Time on the clock, breaks excluded. Expects oldest-first punches.
+pub fn worked_ms(punches: Vec<Punch>, now: i64) -> i64 fails { openroster.dates.DateError } {
+    let total: i64 = 0
+    let open_at: i64 = -1
+    let break_at: i64 = -1
+    for p in punches.view_of() {
+        let ts = openroster.dates.to_ms(p.punched_at)?
+        if p.kind == "in" {
+            open_at = ts
+            break_at = -1
+        } else if open_at >= 0 && p.kind == "break_start" {
+            total += ts - open_at
+            open_at = -1
+            break_at = ts
+        } else if break_at >= 0 && p.kind == "break_end" {
+            open_at = ts
+            break_at = -1
+        } else if p.kind == "out" {
+            if open_at >= 0 { total += ts - open_at }
+            open_at = -1
+            break_at = -1
+        }
+    }
+    if open_at >= 0 { total += std.num.max(0, now - open_at) }
+    total
+}
+
+pub fn worked_minutes(punches: Vec<Punch>, now: i64) -> i64 fails { openroster.dates.DateError } {
+    floor_div(worked_ms(punches, now)?, 60000)
+}
+
+/// Pairs punches into minutes per local day (workedMinutesByDay).
+/// `punches` is oldest-first and already limited to the window (a day either side).
+pub fn worked_minutes_by_day(
+    punches: Vec<Punch>,
+    start_date: str,
+    end_date: str,
+    rounding_minutes: f64,
+    offsets: Vec<i64>,
+    shifts: Vec<ShiftSpan>,
+) -> Map<str, f64> fails { openroster.dates.DateError } {
+    let zone = offsets
+    let start_ms = openroster.dates.to_ms("${start_date}T00:00:00Z")?
+    let zone0 = if zone.len() > 0 { zone.view_of()[0] } else { 0 }
+
+    let by_day: Map<str, f64> = Map.new()
+    let open_at: i64 = -1
+    let break_at: i64 = -1
+    let break_minutes: f64 = 0.0
+
+    for p in punches.view_of() {
+        let ts = openroster.dates.to_ms(p.punched_at)?
+        if p.kind == "in" {
+            open_at = ts
+            break_at = -1
+            break_minutes = 0.0
+        } else if p.kind == "break_start" {
+            break_at = ts
+        } else if p.kind == "break_end" {
+            if break_at >= 0 {
+                break_minutes += std.f64.max(0.0, (ts - break_at).to_f64() / 60000.0)
+                break_at = -1
+            }
+        } else if p.kind == "out" && open_at >= 0 {
+            // which day the shift belongs to: a shift overlapping it, else the local day of the start
+            let mut_key = ""
+            for s in shifts.view_of() {
+                if openroster.dates.overlaps(open_at, ts, openroster.dates.to_ms(s.starts_at)?, openroster.dates.to_ms(s.ends_at)?) {
+                    mut_key = shift_date(s)
+                }
+            }
+            if mut_key.is_empty() {
+                // local day: walk the day open boundaries from the offset list
+                let index = floor_div(ts * 0 + open_at - 0 - (start_ms - zone0 * 60000), MS_DAY)
+                let mut_idx = index
+                loop {
+                    let opens = start_ms + mut_idx * MS_DAY - zone_at(zone, mut_idx) * 60000
+                    if open_at < opens { mut_idx -= 1 } else { break }
+                }
+                loop {
+                    let next_opens = start_ms + (mut_idx + 1) * MS_DAY - zone_at(zone, mut_idx + 1) * 60000
+                    if open_at >= next_opens { mut_idx += 1 } else { break }
+                }
+                mut_key = openroster.dates.add_days(start_date, mut_idx)?
+            }
+            let worked = std.f64.max(0.0, (ts - open_at).to_f64() / 60000.0 - break_minutes)
+            if mut_key >= start_date && mut_key <= end_date {
+                let prev = by_day.lookup(mut_key) ?? 0.0
+                by_day.insert(mut_key.clone(), prev + worked)
+            }
+            open_at = -1
+            break_at = -1
+            break_minutes = 0.0
+        }
+    }
+
+    // rounding is applied per day
+    let keys: Vec<str> = []
+    for k in by_day.keys_view() { keys.push(k.clone()) }
+    for k in keys.view_of() {
+        let v = by_day.lookup(k) ?? 0.0
+        by_day.insert(k.clone(), openroster.timesheet.round_minutes(v, rounding_minutes))
+    }
+    by_day
+}
+
+fn zone_at(zone: Vec<i64>, i: i64) -> i64 {
+    if zone.len() == 0 { return 0 }
+    let last = zone.len().to_i64() - 1
+    let idx = if i < 0 { 0 } else if i > last { last } else { i }
+    zone.view_of()[idx.to_u64()]
+}
+
+pub fn shift_date(s: ShiftSpan) -> str {
+    openroster.pay.date_part(if s.local_date.is_empty() { s.starts_at } else { s.local_date })
+}
+
+test "a clock-in from before midnight stays open the next day" {
+    let midnight = openroster.dates.to_ms("2026-12-02T08:00:00Z")?
+    let rows: Vec<Punch> = []
+    rows.push(Punch { kind: "in", punched_at: "2026-12-01 17:00:00.000Z" })
+    rows.push(Punch { kind: "out", punched_at: "2026-12-01 20:00:00.000Z" })
+    rows.push(Punch { kind: "in", punched_at: "2026-12-02 02:00:00.000Z" })
+    let open = current_punches(rows, midnight)?
+    assert open.len() == 1
+    assert open.view_of()[0].kind == "in"
+    assert worked_ms(open, midnight + MS_HOUR)? == 7 * MS_HOUR
+}
+
+test "closed work from yesterday is left out" {
+    let midnight = openroster.dates.to_ms("2026-12-02T08:00:00Z")?
+    let rows: Vec<Punch> = []
+    rows.push(Punch { kind: "in", punched_at: "2026-12-01 17:00:00.000Z" })
+    rows.push(Punch { kind: "out", punched_at: "2026-12-01 20:00:00.000Z" })
+    assert current_punches(rows, midnight)?.len() == 0
+}
+
+test "breaks do not count as worked time" {
+    let rows: Vec<Punch> = []
+    rows.push(Punch { kind: "in", punched_at: "2026-12-01 09:00:00.000Z" })
+    rows.push(Punch { kind: "break_start", punched_at: "2026-12-01 12:00:00.000Z" })
+    rows.push(Punch { kind: "break_end", punched_at: "2026-12-01 13:00:00.000Z" })
+    let now = openroster.dates.to_ms("2026-12-01T15:00:00Z")?
+    assert worked_ms(rows, now)? == 5 * MS_HOUR
+    assert worked_ms(rows.slice(0, 2), now)? == 3 * MS_HOUR
+}
+
+test "punches pair into daily worked minutes" {
+    let rows: Vec<Punch> = []
+    rows.push(Punch { kind: "in", punched_at: "2026-11-02 09:00:00.000Z" })
+    rows.push(Punch { kind: "out", punched_at: "2026-11-02 17:00:00.000Z" })
+    rows.push(Punch { kind: "in", punched_at: "2026-11-03 09:00:00.000Z" })
+    let no_shifts: Vec<ShiftSpan> = []
+    let no_zone: Vec<i64> = []
+    let result = worked_minutes_by_day(rows, "2026-11-01", "2026-11-07", 0.0, no_zone, no_shifts)?
+    assert (result.lookup("2026-11-02") ?? -1.0) == 480.0
+    assert result.len() == 1
+}
+
+test "breaks subtract and rounding applies per day" {
+    let rows: Vec<Punch> = []
+    rows.push(Punch { kind: "in", punched_at: "2026-11-02 09:00:00.000Z" })
+    rows.push(Punch { kind: "break_start", punched_at: "2026-11-02 12:00:00.000Z" })
+    rows.push(Punch { kind: "break_end", punched_at: "2026-11-02 12:30:00.000Z" })
+    rows.push(Punch { kind: "out", punched_at: "2026-11-02 17:00:00.000Z" })
+    let no_shifts: Vec<ShiftSpan> = []
+    let no_zone: Vec<i64> = []
+    let a = worked_minutes_by_day(rows, "2026-11-01", "2026-11-07", 0.0, no_zone, no_shifts)?
+    assert (a.lookup("2026-11-02") ?? -1.0) == 450.0
+    let b = worked_minutes_by_day(rows, "2026-11-01", "2026-11-07", 30.0, no_zone, no_shifts)?
+    assert (b.lookup("2026-11-02") ?? -1.0) == 450.0
+    assert openroster.timesheet.round_minutes(452.0, 15.0) == 450.0
+    assert openroster.timesheet.round_minutes(458.0, 15.0) == 465.0
+}
