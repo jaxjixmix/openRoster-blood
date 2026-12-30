@@ -1,0 +1,170 @@
+// Kiosk PIN policy + lockout helpers ported from OpenRoster's PocketBase hooks (pb/pb_hooks/lib.js).
+// Hashing itself (HMAC-SHA256 pepper chain) is left to the host runtime.
+namespace openroster.kiosk
+
+pub const PIN_MIN: u64 = 4
+pub const PIN_MAX: u64 = 8
+
+const LOCK_STEPS: [i64; 8] = [0, 0, 0, 10, 30, 300, 900, 1800]
+
+/// Employee facts a weak PIN must not be built from.
+pub struct Hints {
+    phone: str
+    employee_number: str
+    hire_date: str
+}
+
+fn is_digits(value: str) -> bool {
+    if value.is_empty() { return false }
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if c < '0' || c > '9' { return false }
+    }
+    true
+}
+
+/// Only the digits of `value`, as a string.
+fn digits_of(value: str) -> str {
+    let out = ""
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if c >= '0' && c <= '9' { out.push(value[i..i + 1]) }
+    }
+    out
+}
+
+/// True when `value` is exactly its first `size` characters repeated.
+fn repeat_tail(value: str, size: u64) -> bool {
+    if value.len() == 0 { return false }
+    for i in 0..value.len() {
+        if value.byte(i) != value.byte(i % size) { return false }
+    }
+    true
+}
+
+/// Weak-PIN reason, or "" when the PIN is acceptable.
+pub fn pin_is_weak(pin: str, hints: Hints) -> str {
+    if !is_digits(pin) || pin.len() < PIN_MIN || pin.len() > PIN_MAX {
+        return "Kiosk PIN must be 4–8 digits."
+    }
+    let same = true
+    for i in 1..pin.len() {
+        if pin.byte(i) != pin.byte(0) { same = false }
+    }
+    if same { return "Kiosk PIN cannot be the same digit repeated." }
+
+    let up = true
+    let down = true
+    for i in 1..pin.len() {
+        let step_up = pin.byte(i).to_i64() - pin.byte(i - 1).to_i64() == 1
+        let step_down = pin.byte(i - 1).to_i64() - pin.byte(i).to_i64() == 1
+        if !step_up { up = false }
+        if !step_down { down = false }
+    }
+    if up || down { return "Kiosk PIN cannot be a run of consecutive digits." }
+
+    if repeat_tail(pin, 1) { return "Kiosk PIN cannot repeat a short pattern." }
+    if pin.len() % 2 == 0 && repeat_tail(pin, 2) { return "Kiosk PIN cannot repeat a short pattern." }
+
+    let tails: Vec<str> = []
+    collect_tails(mut tails, digits_of(hints.phone))
+    collect_tails(mut tails, digits_of(hints.employee_number))
+    let hire = digits_of(hints.hire_date)
+    if hire.len() >= 8 {
+        let mm = hire[4..6].clone()
+        let dd = hire[6..8].clone()
+        tails.push("${mm}${dd}")
+        tails.push("${dd}${mm}")
+    }
+    for i in 0..tails.len() {
+        if tails.view_of()[i] == pin {
+            return "Kiosk PIN cannot be the employee's own phone number or a date on file."
+        }
+    }
+    ""
+}
+
+fn collect_tails(mut tails: Vec<str>, digits: str) {
+    if digits.len() == 0 { return }
+    if digits.len() >= 6 && digits.len() <= PIN_MAX { tails.push(digits.clone()) }
+    if digits.len() >= 6 { tails.push(last_n(digits, 6)) }
+    if digits.len() >= PIN_MIN { tails.push(last_n(digits, PIN_MIN)) }
+    if digits.len() > PIN_MAX { tails.push(last_n(digits, PIN_MAX)) }
+}
+
+fn last_n(value: str, n: u64) -> str {
+    if value.len() <= n { return value.clone() }
+    value[value.len() - n..].clone()
+}
+
+/// Seconds to lock after `fails` consecutive wrong PINs.
+pub fn lock_seconds(fails: u64) -> i64 {
+    if fails >= 8 { return LOCK_STEPS[7] }
+    LOCK_STEPS[fails]
+}
+
+/// Human-readable lock duration: "10 seconds", "5 minutes".
+pub fn lock_label(seconds: i64) -> str {
+    let s = std.num.max(0, seconds)
+    if s < 60 {
+        if s == 1 { return "1 second" }
+        return "${s} seconds"
+    }
+    let m = (s + 30) / 60
+    if m == 1 { "1 minute" } else { "${m} minutes" }
+}
+
+test "weak kiosk PINs are refused with a readable reason" {
+    let none = Hints { phone: "", employee_number: "", hire_date: "" }
+    assert pin_is_weak("123", none.clone()) == "Kiosk PIN must be 4–8 digits."
+    assert pin_is_weak("123456789", none.clone()) == "Kiosk PIN must be 4–8 digits."
+    assert pin_is_weak("12ab", none.clone()) == "Kiosk PIN must be 4–8 digits."
+    assert pin_is_weak("0000", none.clone()) == "Kiosk PIN cannot be the same digit repeated."
+    assert pin_is_weak("55555555", none.clone()) == "Kiosk PIN cannot be the same digit repeated."
+    assert pin_is_weak("1234", none.clone()) == "Kiosk PIN cannot be a run of consecutive digits."
+    assert pin_is_weak("987654", none.clone()) == "Kiosk PIN cannot be a run of consecutive digits."
+    assert pin_is_weak("121212", none.clone()) == "Kiosk PIN cannot repeat a short pattern."
+    assert pin_is_weak("4949", none.clone()) == "Kiosk PIN cannot repeat a short pattern."
+    assert pin_is_weak("4821", none.clone()) == ""
+    assert pin_is_weak("918273", none.clone()) == ""
+}
+
+test "employee phone, number and hire date are refused as PINs" {
+    let h = Hints { phone: "0400 111 222", employee_number: "EMP-0917", hire_date: "2026-03-15 00:00:00.000Z" }
+    assert pin_is_weak("0417", Hints { phone: "0417", employee_number: "", hire_date: "" }) == "Kiosk PIN cannot be the employee's own phone number or a date on file."
+    assert pin_is_weak("0315", h.clone()) == "Kiosk PIN cannot be the employee's own phone number or a date on file."
+    assert pin_is_weak("0917", h.clone()) == "Kiosk PIN cannot be the employee's own phone number or a date on file."
+    assert pin_is_weak("4821", h.clone()) == ""
+}
+
+test "lockout escalates with each wrong PIN" {
+    assert kiosk_lock_seconds_list() == [0, 0, 0, 10, 30, 300, 900, 1800, 1800]
+    assert lock_label(10) == "10 seconds"
+    assert lock_label(60) == "1 minute"
+    assert lock_label(300) == "5 minutes"
+    assert lock_label(1800) == "30 minutes"
+}
+
+fn kiosk_lock_seconds_list() -> Vec<i64> {
+    let out: Vec<i64> = []
+    for i in 0..9 { out.push(lock_seconds(i)) }
+    out
+}
+
+test "timestamps are written in PocketBase's own date format" {
+    let ms = openroster.dates.to_ms("2026-11-22 23:05:57.907Z")?
+    let s = openroster.kiosk.timestamp(ms)
+    assert s == "2026-11-22 23:05:57.907Z"
+}
+
+/// PocketBase's own timestamp format: "YYYY-MM-DD HH:MM:SS.sssZ".
+pub fn timestamp(ms: i64) -> str {
+    let day = ms / 86400000
+    let rem = ms % 86400000
+    let d = openroster.dates.civil_from_days(day)
+    let hh = rem / 3600000
+    let mm = (rem % 3600000) / 60000
+    let ss = (rem % 60000) / 1000
+    let frac = rem % 1000
+    "${openroster.dates.pad4(d.year)}-${openroster.dates.pad2(d.month)}-${openroster.dates.pad2(d.day)} ${openroster.dates.pad2(hh)}:${openroster.dates.pad2(mm)}:${openroster.dates.pad2(ss)}.${openroster.dates.pad3(frac)}Z"
+}
